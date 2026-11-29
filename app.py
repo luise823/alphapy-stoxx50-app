@@ -42,7 +42,7 @@ with st.sidebar:
     st.header("Costs")
     tc_bps = st.slider("Transaction cost (bps per unit of turnover)", 0, 100, 20, 5,
                        help="Deducted in the first month after each June rebalance. Notebook: 20 bps.")
-    fund_fee = st.slider("Fund management fee (% a year)", 0.00, 1.00, 0.00, 0.05,
+    fund_fee = st.slider("Fund management fee (% a year)", 0.00, 1.00, 0.20, 0.05,
                          help="Not in the notebook (0%). Deducted evenly every month.")
     st.header("Benchmark")
     bench_costs = st.checkbox("Apply the same transaction costs to the benchmark", value=False,
