@@ -1,15 +1,18 @@
-"""Calculations for the Alphapy EURO STOXX 50 FF3 Enhanced app.
+"""Calculations for the Alphapy Fund – EURO STOXX 50 FF3 Enhanced app.
 
-Every function here is a copy of a step in notebook_v3.ipynb, turned into a
+Every function here is a copy of a step in notebook_v6.ipynb, turned into a
 function so the app can rerun it with different assumptions. With the default
-settings (tilt 0.5 pp, value cut 30%, 20 bps costs, no fees) the results are
-the same as in the notebook.
+settings (tilt 0.5 pp, value cut 30%, size and value, 20 bps costs on the fund
+and the benchmark, no fees) the results are the same as in the notebook.
 
-Data: the app reads three CSV files in data/, exported from the notebook
-(see the README). They hold the inputs the notebook builds in Steps 1-5:
+Data: the app reads the CSV files in data/, exported with the notebook's last
+cell (Step 9, see the README):
   formation_inputs.csv  one row per June and stock: market caps and book equity (Step 4)
   monthly_returns.csv   monthly log returns in EUR, dividends included (Step 2)
-  official_and_rf.csv   official EURO STOXX 50 price index returns and the risk-free rate (Step 5b)
+  official_and_rf.csv   official EURO STOXX 50 without dividends (^STOXX50E) and with
+                        dividends (SXRT.DE), and the risk-free rate (Steps 5b and 5d)
+  left_out.csv          members left out of a June portfolio, with the reason (Step 4)
+  sectors.csv           sector and listing country of each stock (Step 6h)
 """
 from pathlib import Path
 
@@ -21,11 +24,19 @@ DATA = Path(__file__).parent / "data"
 
 
 def load_data():
-    """Read the three CSV files exported from the notebook."""
+    """Read the CSV files exported from the notebook.
+
+    The last two files are optional: if they are missing (an older export), the app
+    hides the tables that need them.
+    """
     inputs = pd.read_csv(DATA / "formation_inputs.csv", parse_dates=["date"])
     ret = pd.read_csv(DATA / "monthly_returns.csv", index_col=0, parse_dates=True)
     extra = pd.read_csv(DATA / "official_and_rf.csv", index_col=0, parse_dates=True)
-    return inputs, ret, extra
+    left_out = (pd.read_csv(DATA / "left_out.csv")
+                if (DATA / "left_out.csv").exists() else None)
+    sectors = (pd.read_csv(DATA / "sectors.csv").set_index("ticker")
+               if (DATA / "sectors.csv").exists() else None)
+    return inputs, ret, extra, left_out, sectors
 
 
 # ---------------------------------------------------------------- Step 4
@@ -122,19 +133,22 @@ def net_returns(gross, dates, tos, tc_rate=0.0020, annual_fee=0.0):
 # ---------------------------------------------------------------- whole backtest
 def run_backtest(inputs, ret, extra, tilt=0.005, value_cut=0.30, use_size=True,
                  use_value=True, tc_rate=0.0020, fund_fee=0.0,
-                 bench_costs=False, bench_fee=0.0):
-    """Run Steps 4-6b with the chosen assumptions. Returns (perf, stock_df, info)."""
+                 bench_costs=True, bench_fee=0.0):
+    """Run Steps 4-6b with the chosen assumptions. Returns (perf, stock_df, info).
+
+    As in notebook v6, the benchmark pays the same transaction cost rate on its own
+    turnover by default (bench_costs=True), and the net fund is compared with the
+    net benchmark.
+    """
     stock_df = form_portfolios(inputs, tilt, value_cut, use_size, use_value)
     perf = pd.DataFrame({"fund": holding_returns(stock_df, ret, "w_fund"),
                          "benchmark": holding_returns(stock_df, ret, "w_index")})
-    perf["official"] = extra["official"].reindex(perf.index)
-    perf["rf"] = extra["rf"].reindex(perf.index)
+    for col in ["official", "official_tr", "rf"]:
+        if col in extra:
+            perf[col] = extra[col].reindex(perf.index)
 
     dates, to_fund = turnovers(stock_df, ret, "w_fund")
     perf["fund_net"] = net_returns(perf["fund"], dates, to_fund, tc_rate, fund_fee)
-
-    # Benchmark after costs: an investor who holds the index also trades at each
-    # June (membership changes) and may pay an ETF fee. Off by default, as in the notebook.
     _, to_bench = turnovers(stock_df, ret, "w_index")
     perf["benchmark_net"] = net_returns(perf["benchmark"], dates, to_bench,
                                         tc_rate if bench_costs else 0.0, bench_fee)
@@ -170,6 +184,17 @@ def measures(r, bench, rf, is_benchmark=False):
     return m
 
 
+def results_table(perf):
+    """The four columns of the notebook's Step 6e table: the gross fund against the gross
+    benchmark, the net fund against the net benchmark."""
+    return pd.DataFrame({
+        "Fund (gross)": measures(perf["fund"], perf["benchmark"], perf["rf"]),
+        "Fund (net of costs)": measures(perf["fund_net"], perf["benchmark_net"], perf["rf"]),
+        "Benchmark": measures(perf["benchmark"], perf["benchmark"], perf["rf"], is_benchmark=True),
+        "Benchmark (net of costs)": measures(perf["benchmark_net"], perf["benchmark_net"],
+                                             perf["rf"], is_benchmark=True)})
+
+
 PCT_ROWS = ["Annualized average return", "Compound annual return", "Volatility (annualized)",
             "Maximum drawdown", "Alpha (annualized)", "Tracking error (annualized)"]
 
@@ -192,18 +217,69 @@ def wealth_paths(perf, cols):
     return pd.concat([start_row, perf[cols]]).cumsum().apply(np.exp)
 
 
+def relative_performance(perf):
+    """Fund value relative to the benchmark in %, without and with costs (Step 6d, lower panel)."""
+    w = wealth_paths(perf, ["fund", "fund_net", "benchmark", "benchmark_net"])
+    return pd.DataFrame({"Without costs": w["fund"] / w["benchmark"] - 1,
+                         "With costs": w["fund_net"] / w["benchmark_net"] - 1}) * 100
+
+
 # ---------------------------------------------------------------- Step 6f
-def period_table(perf, fund_col, bench_col, groups):
-    """Compound return per period plus the full sample (Step 6f)."""
-    rets = perf[["fund", fund_col, bench_col]] if fund_col != "fund" else perf[["fund", bench_col]]
+PERIOD_COLS = ["fund gross (%)", "fund net (%)", "benchmark gross (%)", "benchmark net (%)"]
+
+
+def period_table(perf, groups):
+    """Compound return per period plus the full sample, with the difference before and
+    after costs in percentage points (Step 6f)."""
+    rets = perf[["fund", "fund_net", "benchmark", "benchmark_net"]]
     dates = rets.index.to_series()
     per = np.exp(rets.groupby(groups).sum()) - 1
     per.index = [f"{a:%b %Y} – {b:%b %Y}" for a, b in
                  zip(dates.groupby(groups).min(), dates.groupby(groups).max())]
     per["months"] = rets.groupby(groups).size().values
     per.loc["Full sample"] = list(np.exp(rets.sum()) - 1) + [len(rets)]
-    per["difference (pp)"] = (per[fund_col] - per[bench_col]) * 100
-    for c in rets.columns:
-        per[c] = per[c] * 100
+    for col in rets.columns:
+        per[col] = per[col] * 100
+    per["diff no costs (pp)"] = per["fund"] - per["benchmark"]
+    per["diff with costs (pp)"] = per["fund_net"] - per["benchmark_net"]
     per["months"] = per["months"].astype(int)
-    return per
+    per = per.rename(columns={"fund": "fund gross (%)", "fund_net": "fund net (%)",
+                              "benchmark": "benchmark gross (%)",
+                              "benchmark_net": "benchmark net (%)"})
+    return per[["months"] + PERIOD_COLS + ["diff no costs (pp)", "diff with costs (pp)"]].round(2)
+
+
+def holding_years(index):
+    """July to June: Jul 2023 - Jun 2024 -> 2023, ..."""
+    return (index - pd.DateOffset(months=6)).year
+
+
+# ---------------------------------------------------------------- Step 6h
+def exposure(latest, sectors, col):
+    """Benchmark and fund weights of the latest portfolio added up by sector or country (Step 6h)."""
+    d = latest.copy()
+    d[col] = d["ticker"].map(sectors[col]).fillna("Unknown")
+    t = d.groupby(col)[["w_index", "w_fund"]].sum() * 100
+    t["difference (pp)"] = t["w_fund"] - t["w_index"]
+    t.columns = ["Benchmark (%)", "Fund (%)", "Difference (pp)"]
+    t = t.sort_values("Fund (%)", ascending=False)
+    t.loc["Total"] = t.sum()
+    return t.round(2)
+
+
+# ---------------------------------------------------------------- Step 6i
+def single_factor_table(inputs, ret, perf, tilt=0.005, value_cut=0.30):
+    """Size-only and value-only funds next to the combined fund, gross of costs (Step 6i).
+
+    As in the notebook's run_fund, the weights are the index weights plus the tilt,
+    without clipping negative weights.
+    """
+    sd = form_portfolios(inputs, tilt=0.0, value_cut=value_cut)    # scores and index weights
+    cols = {}
+    for name, use_size, use_value in [("Size only", 1, 0), ("Value only", 0, 1),
+                                      ("Size + value (gross)", 1, 1)]:
+        sd["w_single"] = sd["w_index"] + tilt * (use_size * sd["smb"] + use_value * sd["hml"])
+        r = holding_returns(sd, ret, "w_single").reindex(perf.index)
+        cols[name] = measures(r, perf["benchmark"], perf["rf"])
+    cols["Benchmark"] = measures(perf["benchmark"], perf["benchmark"], perf["rf"], is_benchmark=True)
+    return pd.DataFrame(cols)
