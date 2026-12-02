@@ -10,7 +10,7 @@ from plotly.subplots import make_subplots
 
 import strategy as S
 
-NAME = "Alphapy Fund – EURO STOXX 50 FF3 Enhanced"
+NAME = "ALPHAPY FUND – EURO STOXX 50 FF3 ENHANCED STRATEGY SYSTEMATIC ETF"
 st.set_page_config(page_title=NAME, layout="wide")
 st.title(NAME)
 st.caption("Each June the EURO STOXX 50 members are scored on size and value (Fama-French timing) "
